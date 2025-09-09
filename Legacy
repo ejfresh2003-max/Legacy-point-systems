@@ -1,0 +1,384 @@
+import json, os, textwrap, datetime, csv, sys, pathlib
+
+base_dir = "/mnt/data"
+pathlib.Path(base_dir).mkdir(parents=True, exist_ok=True)
+
+script_path = os.path.join(base_dir, "points_rewards.py")
+prizes_path = os.path.join(base_dir, "prizes.json")
+data_path = os.path.join(base_dir, "data.json")
+readme_path = os.path.join(base_dir, "README_points_rewards.txt")
+
+script_code = r'''#!/usr/bin/env python3
+"""
+Points-to-Prizes Manager (multi-user, persistent)
+- Tracks users and their points
+- Lets you define prizes with point costs (and optional stock/quantity)
+- Saves data to JSON files between runs
+- Supports adding points, redeeming prizes, and exporting a CSV report
+Usage:
+    python points_rewards.py
+Data files (created alongside the script if missing):
+    prizes.json  -> prize catalog
+    data.json    -> users, points, and redemption history
+"""
+import json
+import os
+from datetime import datetime
+from typing import Dict, List
+
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+PRIZES_FILE = os.path.join(APP_DIR, "prizes.json")
+DATA_FILE   = os.path.join(APP_DIR, "data.json")
+
+# ---------- Utilities ----------
+def load_json(path, default):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return default
+    except json.JSONDecodeError:
+        print(f"Warning: {path} was not valid JSON. Recreating with defaults.")
+        return default
+
+def save_json(path, data):
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+    os.replace(tmp, path)
+
+def now_iso():
+    return datetime.utcnow().isoformat(timespec="seconds") + "Z"
+
+# ---------- Data Shapes ----------
+# prizes.json:
+# {
+#   "prizes": [
+#       {"name": "Candy Bar", "cost": 10, "stock": null},
+#       {"name": "Gift Card", "cost": 50, "stock": 100}
+#   ]
+# }
+#
+# data.json:
+# {
+#   "users": {
+#       "alice": {"points": 120, "redemptions": [{"name":"Candy Bar","cost":10,"ts":"..."}]}
+#   }
+# }
+
+# ---------- Core Logic ----------
+class Store:
+    def __init__(self, prizes_file=PRIZES_FILE, data_file=DATA_FILE):
+        self.prizes_file = prizes_file
+        self.data_file   = data_file
+        self.prizes = load_json(prizes_file, {"prizes": []})
+        self.data   = load_json(data_file,   {"users": {}})
+
+    # ---- Prize ops ----
+    def list_prizes(self):
+        return self.prizes.get("prizes", [])
+
+    def upsert_prize(self, name: str, cost: int, stock=None):
+        name = name.strip()
+        if cost < 0:
+            raise ValueError("Cost must be >= 0")
+        prizes = self.prizes.get("prizes", [])
+        for p in prizes:
+            if p["name"].lower() == name.lower():
+                p["name"] = name
+                p["cost"] = int(cost)
+                p["stock"] = None if stock is None else int(stock)
+                self.save_all()
+                return
+        prizes.append({"name": name, "cost": int(cost), "stock": None if stock is None else int(stock)})
+        self.save_all()
+
+    def remove_prize(self, name: str):
+        prizes = self.prizes.get("prizes", [])
+        before = len(prizes)
+        prizes = [p for p in prizes if p["name"].lower() != name.strip().lower()]
+        self.prizes["prizes"] = prizes
+        self.save_all()
+        return before - len(prizes)
+
+    def find_prize(self, name: str):
+        for p in self.list_prizes():
+            if p["name"].lower() == name.strip().lower():
+                return p
+        return None
+
+    # ---- User ops ----
+    def ensure_user(self, username: str):
+        u = self.data["users"].get(username)
+        if not u:
+            self.data["users"][username] = {"points": 0, "redemptions": []}
+            self.save_all()
+
+    def list_users(self):
+        return sorted(self.data["users"].keys())
+
+    def get_user(self, username: str):
+        return self.data["users"].get(username)
+
+    def add_points(self, username: str, amount: int):
+        if amount == 0:
+            return
+        self.ensure_user(username)
+        self.data["users"][username]["points"] += int(amount)
+        self.save_all()
+
+    def can_afford(self, username: str, prize) -> bool:
+        u = self.get_user(username)
+        if not u: return False
+        if u["points"] < prize["cost"]:
+            return False
+        # respect stock if specified
+        if prize.get("stock") is not None and prize["stock"] <= 0:
+            return False
+        return True
+
+    def redeem(self, username: str, prize_name: str):
+        prize = self.find_prize(prize_name)
+        if not prize:
+            raise ValueError("Prize not found.")
+        if not self.can_afford(username, prize):
+            raise ValueError("Insufficient points or prize out of stock.")
+        self.data["users"][username]["points"] -= prize["cost"]
+        self.data["users"][username]["redemptions"].append({
+            "name": prize["name"],
+            "cost": prize["cost"],
+            "ts": now_iso()
+        })
+        if prize.get("stock") is not None:
+            prize["stock"] -= 1
+        self.save_all()
+
+    def available_prizes_for(self, username: str):
+        u = self.get_user(username)
+        if not u: return []
+        pts = u["points"]
+        out = []
+        for p in self.list_prizes():
+            in_stock = (p.get("stock") is None) or (p["stock"] > 0)
+            if pts >= p["cost"] and in_stock:
+                out.append(p)
+        return sorted(out, key=lambda x: x["cost"])
+
+    def user_summary(self, username: str):
+        u = self.get_user(username)
+        if not u: return None
+        return {
+            "username": username,
+            "points": u["points"],
+            "redemptions": u["redemptions"]
+        }
+
+    def export_users_csv(self, path: str):
+        import csv
+        with open(path, "w", newline="", encoding="utf-8") as f:
+            w = csv.writer(f)
+            w.writerow(["username", "points", "redemption_count", "last_redeemed_at"])
+            for uname, u in sorted(self.data["users"].items()):
+                last_ts = u["redemptions"][-1]["ts"] if u["redemptions"] else ""
+                w.writerow([uname, u["points"], len(u["redemptions"]), last_ts])
+        return path
+
+    def save_all(self):
+        save_json(self.prizes_file, self.prizes)
+        save_json(self.data_file, self.data)
+
+# ---------- CLI ----------
+def prompt_int(msg, allow_empty=False, default=None):
+    while True:
+        raw = input(msg).strip()
+        if allow_empty and raw == "":
+            return default
+        try:
+            return int(raw)
+        except ValueError:
+            print("Please enter a valid integer.")
+
+def menu():
+    print("\n=== Points-to-Prizes Manager ===")
+    print("1) List prizes")
+    print("2) Add/Update prize")
+    print("3) Remove prize")
+    print("4) Create user")
+    print("5) Add points to user")
+    print("6) Check user's available prizes")
+    print("7) Redeem prize for user")
+    print("8) Show user summary")
+    print("9) Export users CSV")
+    print("0) Save & Exit")
+
+def main():
+    store = Store()
+
+    # ensure files exist
+    if not store.list_prizes():
+        # seed defaults
+        store.upsert_prize("Candy Bar", 10, None)
+        store.upsert_prize("Gift Card", 50, 100)
+        store.upsert_prize("Bluetooth Speaker", 100, 10)
+        store.upsert_prize("Tablet", 200, 5)
+
+    while True:
+        menu()
+        choice = input("Select an option: ").strip()
+        if choice == "1":
+            prizes = store.list_prizes()
+            if not prizes:
+                print("No prizes configured.")
+            else:
+                print("\n-- Prize Catalog --")
+                for p in sorted(prizes, key=lambda x: x["cost"]):
+                    stock = "∞" if p.get("stock") is None else p["stock"]
+                    print(f"- {p['name']} : {p['cost']} pts (stock: {stock})")
+
+        elif choice == "2":
+            name = input("Prize name: ").strip()
+            cost = prompt_int("Point cost: ")
+            stock = input("Stock (leave empty for unlimited): ").strip()
+            stock_val = None if stock == "" else int(stock)
+            store.upsert_prize(name, cost, stock_val)
+            print("Prize saved.")
+
+        elif choice == "3":
+            name = input("Prize name to remove: ").strip()
+            removed = store.remove_prize(name)
+            if removed:
+                print("Removed.")
+            else:
+                print("No matching prize found.")
+
+        elif choice == "4":
+            username = input("New username: ").strip()
+            if not username:
+                print("Username cannot be empty.")
+            else:
+                store.ensure_user(username)
+                print(f"User '{username}' is ready.")
+
+        elif choice == "5":
+            username = input("Username: ").strip()
+            amt = prompt_int("Points to add (use negative to subtract): ")
+            store.add_points(username, amt)
+            u = store.get_user(username)
+            if u:
+                print(f"{username} now has {u['points']} points.")
+            else:
+                print("User not found (was created?).")
+
+        elif choice == "6":
+            username = input("Username: ").strip()
+            avail = store.available_prizes_for(username)
+            if not avail:
+                u = store.get_user(username)
+                if not u:
+                    print("User not found.")
+                else:
+                    print(f"No redeemable prizes. Current points: {u['points']}")
+            else:
+                print("-- Redeemable now --")
+                for p in avail:
+                    stock = "∞" if p.get("stock") is None else p["stock"]
+                    print(f"- {p['name']} : {p['cost']} pts (stock: {stock})")
+
+        elif choice == "7":
+            username = input("Username: ").strip()
+            prize_name = input("Prize to redeem: ").strip()
+            try:
+                store.redeem(username, prize_name)
+                u = store.get_user(username)
+                print(f"Redeemed '{prize_name}'. {username} now has {u['points']} points.")
+            except ValueError as e:
+                print(f"Could not redeem: {e}")
+
+        elif choice == "8":
+            username = input("Username: ").strip()
+            summary = store.user_summary(username)
+            if not summary:
+                print("User not found.")
+            else:
+                print(f"\n-- {summary['username']} --")
+                print(f"Points: {summary['points']}")
+                if not summary["redemptions"]:
+                    print("No redemptions yet.")
+                else:
+                    print("Redemptions:")
+                    for r in summary["redemptions"]:
+                        print(f"  - {r['ts']}: {r['name']} ({r['cost']} pts)")
+
+        elif choice == "9":
+            out = os.path.join(APP_DIR, "users_report.csv")
+            path = Store().export_users_csv(out)
+            print(f"Exported: {path}")
+
+        elif choice == "0":
+            Store().save_all()
+            print("Saved. Bye!")
+            break
+        else:
+            print("Invalid choice. Try again.")
+
+if __name__ == "__main__":
+    main()
+'''
+
+# Write the script
+with open(script_path, "w", encoding="utf-8") as f:
+    f.write(script_code)
+
+# Seed example prizes.json and data.json (script will also create if missing)
+initial_prizes = {
+    "prizes": [
+        {"name": "Candy Bar", "cost": 10, "stock": None},
+        {"name": "Gift Card", "cost": 50, "stock": 100},
+        {"name": "Bluetooth Speaker", "cost": 100, "stock": 10},
+        {"name": "Tablet", "cost": 200, "stock": 5}
+    ]
+}
+with open(prizes_path, "w", encoding="utf-8") as f:
+    json.dump(initial_prizes, f, indent=2)
+
+initial_data = {
+    "users": {
+        "alice": {"points": 65, "redemptions": []},
+        "bob": {"points": 15, "redemptions": []}
+    }
+}
+with open(data_path, "w", encoding="utf-8") as f:
+    json.dump(initial_data, f, indent=2)
+
+readme = """\
+Points-to-Prizes Manager (multi-user)
+====================================
+Files created:
+- points_rewards.py         -> main program (run with: python points_rewards.py)
+- prizes.json               -> editable catalog of prizes
+- data.json                 -> users, points, and redemption history
+
+Quick Start
+-----------
+1) Download all three files to the same folder.
+2) Run:
+   python points_rewards.py
+
+Main Features
+-------------
+- Create users and add/subtract points
+- Define prizes with point costs and optional stock (None = unlimited)
+- Check which prizes a user can currently redeem
+- Redeem prizes (deducts points and stock, logs history)
+- Export a CSV summary of users
+
+Pro Tips
+--------
+- Edit prizes.json by hand if you prefer (keep it valid JSON).
+- You can seed users in data.json as needed.
+- Stock can be set to a number or null for unlimited.
+"""
+with open(readme_path, "w", encoding="utf-8") as f:
+    f.write(readme)
+
+script_path, prizes_path, data_path, readme_path
